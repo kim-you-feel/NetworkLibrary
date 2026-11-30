@@ -1,6 +1,5 @@
 #pragma once
 
-
 class CPacket
 {
 protected:
@@ -78,7 +77,7 @@ public:
 	// Return: (int)복사한 사이즈.
 	//////////////////////////////////////////////////////////////////////////
 	int		PutData(char* chpSrc, int iSrcSize);
-
+	int refCount;
 
 private:
 	char* m_chpBuffer;

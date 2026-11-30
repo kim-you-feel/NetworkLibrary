@@ -3,9 +3,19 @@
 #include <map>
 #include <vector>
 
-class CPacket;
 
+
+class CPacket;
 struct SESSION;
+
+struct SerializeInfo
+{
+	CPacket* packet;
+	unsigned int totalLen;
+	unsigned int offset;
+};
+
+
 
 class CLANSERVER
 {

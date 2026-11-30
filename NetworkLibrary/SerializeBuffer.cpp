@@ -1,11 +1,11 @@
 #include <windows.h>
 #include "SerializeBuffer.h"
 
-CPacket::CPacket() : m_chpBuffer(new char[eBUFFER_DEFAULT]), frontPtr(m_chpBuffer), rearPtr(m_chpBuffer), m_iBufferSize(eBUFFER_DEFAULT), m_iDataSize(0)
+CPacket::CPacket() : m_chpBuffer(new char[eBUFFER_DEFAULT]), frontPtr(m_chpBuffer), rearPtr(m_chpBuffer), m_iBufferSize(eBUFFER_DEFAULT), m_iDataSize(0), refCount(0)
 {
 }
 
-CPacket::CPacket(int iBufferSize) :m_chpBuffer(new char[iBufferSize]), frontPtr(m_chpBuffer), rearPtr(m_chpBuffer), m_iBufferSize(iBufferSize), m_iDataSize(0)
+CPacket::CPacket(int iBufferSize) :m_chpBuffer(new char[iBufferSize]), frontPtr(m_chpBuffer), rearPtr(m_chpBuffer), m_iBufferSize(iBufferSize), m_iDataSize(0), refCount(0)
 {
 }
 

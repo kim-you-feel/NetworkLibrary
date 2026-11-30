@@ -4,12 +4,13 @@
 #include <utility>
 #include <map>
 #include <process.h>
-#include "RingBuffer.h"
-#include "SerializeBuffer.h"
 #include <conio.h>
 #include <list>
-#include "CLanServer.h"
 #include <numeric>
+#include "CLanServer.h"
+#include "SerializeRingBuffer.h"
+#include "RingBuffer.h"
+#include "SerializeBuffer.h"
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -19,10 +20,12 @@ struct SESSION
 {
 	unsigned long long sessionID;
 	SOCKET socket;
+	SERIALIZE_RINGBUFFER serializeSendBuffer;
+	SERIALIZE_RINGBUFFER sendingBuffer{100};
 	CRingBuffer recvBuffer;
-	CRingBuffer sendBuffer;
 	OVERLAPPED recvOverlapped{};
 	OVERLAPPED sendOverlapped{};
+	CRITICAL_SECTION cs_session;
 	unsigned int ioCount;
 	bool isSend;
 };
@@ -43,11 +46,7 @@ BOOL AssociateDeviceWithCompletionPort
 
 }
 
-
-
-
 // MAIN
-
 bool CLANSERVER::Start(unsigned short port, unsigned int workerCnt, bool nagleFlag, unsigned short maxUserNum)
 {
 	// 네트워크 초기화
@@ -195,7 +194,7 @@ unsigned int _stdcall CLANSERVER::Accept_Thread()
 		sessionCount++;
 
 
-
+		InitializeCriticalSection(&tempSession->cs_session);
 		tempSession->socket = tempClientSocket;
 		tempSession->sessionID = tempSessionID;
 		tempSession->ioCount = 1;
@@ -220,6 +219,9 @@ unsigned int _stdcall CLANSERVER::Accept_Thread()
 
 		sessionArr[tempSessionIndex] = tempSession;
 
+		OnAccept(tempSession->sessionID);
+
+
 		retRecv = WSARecv(
 			tempSession->socket,
 			wsabuf,
@@ -242,7 +244,7 @@ unsigned int _stdcall CLANSERVER::Accept_Thread()
 		}
 
 		
-		OnAccept(tempSession->sessionID);
+	
 
 		
 		
@@ -274,7 +276,7 @@ unsigned int _stdcall CLANSERVER::IOCP_Worker_Thread()
 			if (!retGQCS)
 			{
 				// 완료 패킷을 꺼내지 못한 ERROR.
-				std::cout << "FQCS False, NOT COMPLETE PACKET" << std::endl;
+				std::cout << "GQCS False, NOT COMPLETE PACKET" << std::endl;
 				return 0;
 			}
 
@@ -343,6 +345,7 @@ unsigned int _stdcall CLANSERVER::IOCP_Worker_Thread()
 
 				tempSession->recvBuffer.Dequeue(tempPacket.GetBufferPtr(), 10);
 				tempPacket.MoveWritePos(10);
+
 				OnMessage(tempSession->sessionID, &tempPacket);
 
 			}
@@ -361,8 +364,41 @@ unsigned int _stdcall CLANSERVER::IOCP_Worker_Thread()
 		}
 		else
 		{
+
+			SERIALIZE_RINGBUFFER* tempSendingBuf = &tempSession->sendingBuffer;
+			SerializeInfo* tempInfo;
 			// send 시 로직 처리. 및 IO_COUNT 감소.
-			tempSession->sendBuffer.MoveFront(transferred);
+			while (transferred > 0) 
+			{
+				// transferred 보다 packet의 len이 적을 경우, DeQueue를 하면 안됨.
+				// Peek 로 검사 후 MoveFront
+				tempInfo = tempSendingBuf->Peek(0);
+				unsigned int realLen = tempInfo->totalLen - tempInfo->offset;
+
+				// transferred 보다 realLen이 작을 경우
+				// 이 때는 refCount를 원자적으로 감소 및 0이 되었을 때 삭제.
+				if (transferred >= realLen) 
+				{
+					tempSendingBuf->MoveFront(1);
+					if (InterlockedDecrement((long*)&tempInfo->packet->refCount) == 0)
+					{
+						delete tempInfo->packet;
+						
+					}
+					transferred -= realLen;
+					delete tempInfo;
+				}
+				else
+				{
+					// transferred 보다 realLen이 클경우 Info의 offset을 조절해야 함.
+					tempInfo->offset += transferred;
+					break;
+				}
+				
+			}
+			
+
+
 			
 			/*std::cout << "Decrement 366" << std::endl;*/
 			if (InterlockedDecrement(&tempSession->ioCount) == 0)
@@ -389,26 +425,72 @@ bool CLANSERVER::SendPost(SESSION* tempSession)
 	// Error 가 아니면 true 반환.
 
 	int retSend = 0;
-	WSABUF wsaBuf_Send[2];
+	WSABUF wsaBuf_Send[100];
+	SerializeInfo* tempInfo;
+	unsigned int bufCount = 0;
+	SERIALIZE_RINGBUFFER* tempSendBuf;
+	SERIALIZE_RINGBUFFER* tempSendingBuf;
+
+	tempSendBuf = &tempSession->serializeSendBuffer;
+	tempSendingBuf = &tempSession->sendingBuffer;
+
+	int sendingBufSize = tempSendingBuf->getUseSize();
+	int sendBufSize = tempSendBuf->getUseSize();
+
+	// 조기 탈출.
+	if (sendingBufSize + sendBufSize == 0)
+	{
+		return true;
+	}
 
 	if (InterlockedExchange8((char*)&tempSession->isSend, true) != false)
 	{
 		return true;
 	}
+	
+	// 조기 탈출 로직에서는 0이 아니었지만 그 사이에 다른 스레드가 소유권 획득 및 큐를 처리 했을 가능성이 있음. 그래서 다시 UseSIze를 계산 해야 함.
+	sendingBufSize = tempSendingBuf->getUseSize();
+	sendBufSize = tempSendBuf->getUseSize();
 
-	wsaBuf_Send[0].buf = tempSession->sendBuffer.GetFrontBufferPtr();
-	wsaBuf_Send[0].len = tempSession->sendBuffer.DirectDequeueSize();
-	/*wsaBuf_Send[1].buf = (char*)&tempSession->sendBuffer;
-	wsaBuf_Send[1].len = tempSession->sendBuffer.getUseSize() - tempSession->sendBuffer.DirectDequeueSize();*/
-
-	if (wsaBuf_Send[0].len == 0)
+	// SendingList에 남아있는 메시지가 있나 확인.
+	for (; bufCount < sendingBufSize; bufCount++)
 	{
-		InterlockedExchange8((char*)&tempSession->isSend, false);
-		return true;
+		tempInfo = tempSendingBuf->Peek(bufCount);
+		wsaBuf_Send[bufCount].buf = (char*)(tempInfo->packet->GetBufferPtr() + tempInfo->offset);
+		wsaBuf_Send[bufCount].len = (tempInfo->totalLen - tempInfo->offset);
 	}
 
+	// 그 후 serializeSendBuffer에 들어온 새로운 메시지를 전송.
+	for (int i = 0; i < sendBufSize; bufCount++, i++)
+	{
+		tempSendBuf->Dequeue(tempInfo);
+		wsaBuf_Send[bufCount].buf = (char*)tempInfo->packet->GetBufferPtr();
+		wsaBuf_Send[bufCount].len = tempInfo->totalLen;
+		tempSendingBuf->Enqueue(tempInfo);
+		// SendingList에 현재 Send 한 serializeInfo 추가.
+		// SendingList에는 그럼 SerializeInfo 정보가 담겨 있어야 함.
+	}
+
+	// 다시 계산한 UseSize가 0일 때.
+	if (bufCount == 0)
+	{
+		InterlockedExchange8((char*)&tempSession->isSend, false);
+		sendingBufSize = tempSendingBuf->getUseSize();
+		sendBufSize = tempSendBuf->getUseSize();
+		if (sendingBufSize + sendBufSize > 0)
+		{
+			// 소유권 획득 후 다른 스레드에서 enqueue를 했을 경우 packet이 들어있게 됨.
+			// 만약 바로 return을 하게 되면, packet이 들어있는 상태지만, 처리를 안 함.
+			SendPost(tempSession);
+		}
+		return true;
+	}
+	
+	
+
+	
 	InterlockedIncrement(&tempSession->ioCount);
-	retSend = WSASend(tempSession->socket, wsaBuf_Send, 1, nullptr, 0, &tempSession->sendOverlapped, nullptr);
+	retSend = WSASend(tempSession->socket, wsaBuf_Send, bufCount , nullptr, 0, &tempSession->sendOverlapped, nullptr);
 	if (retSend == SOCKET_ERROR)
 	{
 		int err = WSAGetLastError();
@@ -476,15 +558,28 @@ bool CLANSERVER::Disconnect(unsigned long long sessionID)
 
 bool CLANSERVER::SendPacket(unsigned long long sessionID, CPacket* packet)
 {
+
+
 	SESSION* tempSession;
 	unsigned short sessionIndex = static_cast<unsigned short>(sessionID >> 48);
 	tempSession = sessionArr[sessionIndex];
+
+	EnterCriticalSection(&tempSession->cs_session);
+
+	InterlockedIncrement((long*)&packet->refCount);
+
+	SerializeInfo* serializeInfo = new SerializeInfo;
+	serializeInfo->packet = packet;
+	serializeInfo->totalLen = packet->GetDataSize();
+	serializeInfo->offset = 0;
 	
-	tempSession->sendBuffer.Enqueue(packet->GetBufferPtr(), packet->GetDataSize());
+	tempSession->serializeSendBuffer.Enqueue(serializeInfo);
+	LeaveCriticalSection(&tempSession->cs_session);
+
+
 	bool retSendPost = false;
 	retSendPost = SendPost(tempSession);
-
-
+	
 
 	return retSendPost;
 }
